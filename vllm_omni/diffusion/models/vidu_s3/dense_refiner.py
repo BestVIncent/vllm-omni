@@ -18,7 +18,14 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding
+from .layers import (
+    GatedMLP,
+    Int8Linear,
+    RMSNorm,
+    TimestepEmbedding,
+    validate_attention_backend,
+    vidu_s3_attention,
+)
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -51,6 +58,7 @@ class ViduS3DenseRefiner(nn.Module):
         dtype: str | torch.dtype = "bf16",
         gemm_backend: str | None = None,
         task: str = "avatar",
+        attention_backend: str = "auto",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
     ) -> None:
@@ -66,6 +74,7 @@ class ViduS3DenseRefiner(nn.Module):
         if not is_gpu_device(self.device):
             raise ValueError("Refiner requires a GPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
+        self.attention_backend = validate_attention_backend(attention_backend)
         self.cp_group = cp_group
 
         if path is None:
@@ -111,6 +120,7 @@ class ViduS3DenseRefiner(nn.Module):
                     quantized=gemm_backend == "int8",
                     cp_group=cp_group,
                     tp_group=tp_group,
+                    attention_backend=self.attention_backend,
                 )
                 for _ in range(depth)
             )
@@ -263,9 +273,11 @@ class RefinerAttention(nn.Module):
         avatar: bool,
         quantized: bool,
         cp_group=None,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.cp_group = cp_group
+        self.attention_backend = attention_backend
         self.heads, self.head_dim = heads, hidden // heads
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
@@ -308,10 +320,10 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
-        # attends over; the backbones transpose because they hold [batch,
-        # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
+        # q, k and v are [batch, heads, tokens, head_dim]; the result returns as [tokens, heads, batch, head_dim].
+        out = vidu_s3_attention(q, k, v, backend=self.attention_backend, kind="refiner", layout="bhtd").permute(
+            2, 1, 0, 3
+        )
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
@@ -343,6 +355,7 @@ class RefinerBlock(nn.Module):
         quantized: bool,
         cp_group=None,
         tp_group=None,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.self_attention = RefinerAttention(
@@ -351,6 +364,7 @@ class RefinerBlock(nn.Module):
             avatar=avatar,
             quantized=quantized,
             cp_group=cp_group,
+            attention_backend=attention_backend,
         )
         self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=torch.bfloat16, tp_group=tp_group)
         self.x_adamod = RefinerAdaLN(hidden)

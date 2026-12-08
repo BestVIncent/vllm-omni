@@ -69,15 +69,21 @@ from .conditioning import (
     build_avatar_audio,
     canvas_size,
     image_size,
+    load_avatar_audio,
+    load_avatar_reference,
     load_image,
     load_video,
     probe_editing_source,
 )
+from .layers import validate_attention_backend, validate_i0_renoise_t
 from .utils import (
+    AvatarReferenceChange,
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
+    frames_for_duration,
+    parse_avatar_reference_timeline,
     parse_prompt_timeline,
     watermark_frames,
 )
@@ -91,6 +97,7 @@ HF_WAV2VEC = "facebook/wav2vec2-base-960h"
 HF_VIDEO_VAE = "Wan-AI/Wan2.2-TI2V-5B"
 VIDEO_VAE_FILE = "Wan2.2_VAE.pth"
 MAX_TEXT_TOKENS = 4096
+DEFAULT_MAX_AVATAR_FRAMES = 1441
 
 # Reading a request's media can fail on the client's side: unreadable files, or
 # ffmpeg refusing a stream. Every rank must hear about it, so rank 0 turns these
@@ -197,9 +204,32 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         self.revision = od_config.revision
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
+        self.backbone_gemm_backend: str | None = cfg.get("backbone_gemm_backend")
+        self.refiner_gemm_backend: str | None = cfg.get("refiner_gemm_backend")
+        self.attention_backend: str = validate_attention_backend(cfg.get("attention_backend"))
+        self.i0_renoise_t: float = validate_i0_renoise_t(cfg.get("i0_renoise_t", 0.0))
+        sink_clean = cfg.get("sink_clean")
+        if sink_clean is not None and not isinstance(sink_clean, bool):
+            raise ValueError("sink_clean must be a boolean")
+        self.sink_clean: bool | None = sink_clean
+        raw_timesteps = cfg.get("timesteps")
+        self.timesteps: tuple[float, ...] | None = (
+            tuple(float(t) for t in raw_timesteps) if raw_timesteps is not None else None
+        )
+        max_num_frames = cfg.get("max_num_frames", DEFAULT_MAX_AVATAR_FRAMES)
+        if isinstance(max_num_frames, bool) or not isinstance(max_num_frames, int) or max_num_frames < 25:
+            raise ValueError(f"max_num_frames must be an integer >= 25, got {max_num_frames!r}")
+        self.max_num_frames: int = max_num_frames
+
         # Cheap metadata read (no tensor load) so task/variant are available
         # without touching checkpoint files.
-        self.checkpoint = ViduS3Checkpoint.from_snapshot(self.model_root, variant_str, validate=False)
+        self.checkpoint = ViduS3Checkpoint.from_snapshot(
+            self.model_root,
+            variant_str,
+            backbone_gemm_backend=self.backbone_gemm_backend,
+            refiner_gemm_backend=self.refiner_gemm_backend,
+            validate=False,
+        )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
@@ -311,6 +341,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 path=self.checkpoint.backbone,
                 device=self.device,
                 task=self.task,
+                timesteps=self.timesteps,
+                i0_renoise_t=self.i0_renoise_t,
+                sink_clean=self.sink_clean,
+                attention_backend=self.attention_backend,
                 tp_group=get_world_group().device_group,
             )
         from .dense_backbone import ViduS3DenseBackbone
@@ -321,6 +355,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             path=self.checkpoint.backbone,
             device=self.device,
             task=self.task,
+            gemm_backend=self.backbone_gemm_backend,
+            timesteps=self.timesteps,
+            i0_renoise_t=self.i0_renoise_t,
+            sink_clean=self.sink_clean,
+            attention_backend=self.attention_backend,
             cp_group=cp_group,
         )
 
@@ -334,6 +373,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             path=self.checkpoint.refiner,
             device=self.device,
             task=self.task,
+            gemm_backend=self.refiner_gemm_backend,
+            attention_backend=self.attention_backend,
             cp_group=get_world_group().device_group,
         )
 
@@ -353,7 +394,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         group = get_world_group()
         try:
-            payload = run_on_rank_zero(group, lambda: build_payload(request, self.task), client_error=OmniClientError)
+            payload = run_on_rank_zero(
+                group,
+                lambda: build_payload(request, self.task, max_num_frames=self.max_num_frames),
+                client_error=OmniClientError,
+            )
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
@@ -394,22 +439,33 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # ── stage: media encode (VAE only) ────────────────────────────────────
         # One stage at a time: the VAE is released before the backbone loads,
         # so the two never share a card.
+        avatar_reference_timeline: tuple[AvatarReferenceChange, ...] = ()
+        avatar_ref_latents: dict[int, torch.Tensor] = {}
         vae = self.load_vae()
         try:
             if task == "avatar":
-                img_lr = load_image(payload["image_path"], size=(w, h)).to(self.device)
-                img_hr = load_image(payload["image_path"], size=(2 * w, 2 * h)).to(self.device)
+                portrait_source = (
+                    payload.get("image_data") if payload.get("image_data") is not None else payload["image_path"]
+                )
+                img_lr = load_image(portrait_source, size=(w, h)).to(self.device)
+                img_hr = load_image(portrait_source, size=(2 * w, 2 * h)).to(self.device)
                 cond_latent = vae.encode(img_lr, image=True)
                 ref_latent = vae.encode(img_hr, image=True)
 
-                import soundfile as sf
+                # Encode each unique Avatar reference image once on the backbone grid.
+                avatar_ref_sources: list = payload.get("avatar_reference_sources", [])
+                for ref_idx, ref_src in enumerate(avatar_ref_sources):
+                    ref_pixels = load_avatar_reference(ref_src, side).to(self.device)
+                    avatar_ref_latents[ref_idx] = vae.encode(ref_pixels, image=True)
+                avatar_reference_timeline = tuple(
+                    AvatarReferenceChange(float(entry["start"]), tuple(entry["image_indices"]))
+                    for entry in payload.get("avatar_reference_timeline", ())
+                )
 
-                audio_np, sr = sf.read(payload["audio_path"], always_2d=True, dtype="float32")
-                wave = torch.from_numpy(audio_np.T)[None]
-                if sr != 48_000:
-                    wave = F.interpolate(
-                        wave, size=round(wave.size(-1) * 48_000 / sr), mode="linear", align_corners=False
-                    )
+                audio_source = (
+                    payload.get("audio_data") if payload.get("audio_data") is not None else payload["audio_path"]
+                )
+                wave = load_avatar_audio(audio_source)
                 samples = round(duration * 48_000)
                 if wave.size(-1) < samples:
                     raise ValueError("Audio shorter than requested video duration")
@@ -422,7 +478,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 ).to(self.device)
                 audio_ref = audio_cond[:, :64]
                 speech_cond = audio_cond[:, 64:]
-                soundtrack = F.pad(wave[0], (2000, 0))  # 1/6 s silent head
+                soundtrack = F.pad(wave[0], (2000, 0))  # 1/24 s (1 frame at 24 fps) silent head
             else:
                 src = load_video(
                     payload["video_path"],
@@ -470,6 +526,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 ref_latents=() if task == "avatar" else ref_latents,
                 audio_ref=audio_ref if task == "avatar" else None,
                 speech_cond=speech_cond if task == "avatar" else None,
+                avatar_reference_timeline=avatar_reference_timeline,
+                avatar_ref_latents=avatar_ref_latents,
             )
             windows = [window.cpu() for window in windows]
         finally:
@@ -569,18 +627,32 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         ref_latents,
         audio_ref,
         speech_cond,
+        avatar_reference_timeline: tuple[AvatarReferenceChange, ...] = (),
+        avatar_ref_latents: dict[int, torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         self.backbone.reset()
         outputs: list[torch.Tensor] = []
+        ref_map = avatar_ref_latents or {}
         try:
             if task == "avatar":
                 n_chunks = 1 + round(duration * 2)
                 idx, last_idx = 0, None
+                ref_iter = iter(avatar_reference_timeline)
+                next_ref = next(ref_iter, None)
+                active_refs: tuple[torch.Tensor, ...] = ()
                 for i in range(n_chunks):
                     t = max(0.0, (i - 1) * 0.5)
                     while idx + 1 < len(intervals) and intervals[idx + 1][0] <= t:
                         idx += 1
                     supply = last_idx is None or idx != last_idx
+                    # Advance reference timeline; keep the same tuple identity between
+                    # switches so MoE backbone reuses its cached reference KV.
+                    ref_change = None
+                    while next_ref is not None and next_ref.start <= t:
+                        ref_change = next_ref
+                        next_ref = next(ref_iter, None)
+                    if ref_change is not None:
+                        active_refs = tuple(ref_map[ref_idx] for ref_idx in ref_change.images)
                     req = ViduS3AvatarBackboneRequest(
                         resolution=(cond.shape[-2] * 16, cond.shape[-1] * 16),
                         duration=duration,
@@ -588,9 +660,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                         cond_video_latent=cond,
                         audio_ref=audio_ref,
                         speech_cond=speech_cond,
+                        references=active_refs,
                         mode="prefill" if i == 0 else "decode",
                         prompt=prompt_embeds[idx] if supply else None,
                         prompt_mask=prompt_masks[idx] if supply else None,
+                        cache_references=True,
                     )
                     outputs.append(self.backbone.infer(req))
                     last_idx = idx
@@ -690,7 +764,39 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
 
-def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
+def _dedupe_avatar_reference_timeline(
+    changes: tuple[AvatarReferenceChange, ...],
+    side: float,
+) -> tuple[list, list[dict]]:
+    """Deduplicate Avatar reference images across timeline entries and validate each."""
+    sources: list = []
+    key_to_idx: dict[object, int] = {}
+    indexed_timeline: list[dict] = []
+    for change in changes:
+        indices: list[int] = []
+        for image in change.images:
+            key: object = ("path", str(image)) if isinstance(image, (str, Path)) else ("pil", id(image))
+            if key not in key_to_idx:
+                try:
+                    ref_w, ref_h = image_size(image, "Avatar reference")
+                except ValueError as exc:
+                    raise OmniClientError(str(exc)) from exc
+                cw, ch = canvas_size(side, ref_w / ref_h)
+                if cw * ch > 2 * side * side:
+                    raise OmniClientError(f"Avatar reference image aspect ratio cannot fit the Backbone grid: {image}")
+                key_to_idx[key] = len(sources)
+                sources.append(image)
+            indices.append(key_to_idx[key])
+        indexed_timeline.append({"start": change.start, "image_indices": tuple(indices)})
+    return sources, indexed_timeline
+
+
+def build_payload(
+    request: DiffusionRequestBatch,
+    task: str,
+    *,
+    max_num_frames: int = DEFAULT_MAX_AVATAR_FRAMES,
+) -> dict:
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -710,7 +816,15 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
     if task == "avatar":
         # The framework's image-model default is one frame. Treat it as unset
         # here because Avatar requires the initial portrait plus body chunks.
-        num_frames = sp.num_frames if sp.num_frames not in (None, 1) else 25
+        if sp.num_frames not in (None, 1):
+            num_frames = sp.num_frames
+        elif extra.get("duration") is not None:
+            try:
+                num_frames = frames_for_duration(extra["duration"])
+            except ValueError as exc:
+                raise OmniClientError(str(exc)) from exc
+        else:
+            num_frames = 25
     else:
         num_frames = sp.num_frames or 1
     resolution = str(extra.get("backbone_resolution", "512"))
@@ -720,8 +834,12 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
         )
 
     if task == "avatar":
-        if not 25 <= num_frames <= 1441:
-            raise OmniClientError("Avatar: 25..1441 frames (1..60 s plus reference frame)")
+        if not 25 <= num_frames <= max_num_frames:
+            if max_num_frames == DEFAULT_MAX_AVATAR_FRAMES:
+                raise OmniClientError("Avatar: 25..1441 frames (1..60 s plus reference frame)")
+            raise OmniClientError(
+                f"Avatar: 25..{max_num_frames} frames (1..{(max_num_frames - 1) / 24:.1f} s plus reference frame)"
+            )
         if (num_frames - 1) % 12:
             raise OmniClientError("Avatar num_frames must be 1 + 12*N at 24 FPS")
         for key in ("image_path", "audio_path"):
@@ -729,6 +847,26 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
                 raise OmniClientError(f"Avatar requires extra_args.{key}")
         image_path = Path(extra["image_path"]).resolve()
         width, height = image_size(image_path, "Avatar portrait")
+        duration = (num_frames - 1) / 24.0
+        side = float(RESOLUTION_PRESETS[resolution])
+
+        ref_timeline_input = extra.get("reference_timeline")
+        static_refs = extra.get("reference_image_paths")
+        if ref_timeline_input is not None and static_refs:
+            raise OmniClientError("Avatar accepts either reference_timeline or reference_image_paths, not both")
+        if ref_timeline_input is not None:
+            try:
+                changes = parse_avatar_reference_timeline(ref_timeline_input, duration)
+            except (OSError, ValueError) as exc:
+                raise OmniClientError(str(exc)) from exc
+        elif static_refs:
+            try:
+                changes = parse_avatar_reference_timeline([{"start": 0.0, "images": list(static_refs)}], duration)
+            except (OSError, ValueError) as exc:
+                raise OmniClientError(str(exc)) from exc
+        else:
+            changes = ()
+        avatar_reference_sources, avatar_reference_timeline = _dedupe_avatar_reference_timeline(changes, side)
         return {
             "task": "avatar",
             "text": text,
@@ -738,6 +876,8 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             "aspect": width / height,
             "image_path": str(image_path),
             "audio_path": str(Path(extra["audio_path"]).resolve()),
+            "avatar_reference_sources": avatar_reference_sources,
+            "avatar_reference_timeline": avatar_reference_timeline,
         }
     else:
         if not extra.get("video_path"):

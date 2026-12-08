@@ -106,10 +106,20 @@ def export_shards(directory: Path, manifest: dict) -> list[str]:
     return shards
 
 
-def validate_export(directory: Path, task: str, kind: str) -> None:
+def validate_export(
+    directory: Path,
+    task: str,
+    kind: str,
+    *,
+    gemm_backend: str | None = None,
+) -> None:
     manifest = json.loads((directory / "export_manifest.json").read_text())
     config = json.loads((directory / "config.json").read_text())
-    precision = "w4a8" if kind == "pro" else "int8"
+    default_precision = "w4a8" if kind == "pro" else "int8"
+    precision = default_precision if gemm_backend is None else gemm_backend
+    allowed = ("w4a8", "bf16") if kind == "pro" else ("int8", "bf16")
+    if precision not in allowed:
+        raise ValueError(f"{directory}: unsupported gemm_backend {precision!r} for {kind}; expected one of {allowed}")
     if (
         manifest.get("task") != task
         or manifest.get("kind") != kind
@@ -141,6 +151,8 @@ class ViduS3Checkpoint:
     variant: str
     backbone: Path
     refiner: Path
+    backbone_gemm_backend: str | None = None
+    refiner_gemm_backend: str | None = None
 
     @classmethod
     def from_snapshot(
@@ -150,6 +162,8 @@ class ViduS3Checkpoint:
         *,
         backbone: Path | None = None,
         refiner: Path | None = None,
+        backbone_gemm_backend: str | None = None,
+        refiner_gemm_backend: str | None = None,
         validate: bool = True,
     ) -> ViduS3Checkpoint:
         """Resolve the checkpoint layout for *model_variant*.
@@ -160,17 +174,26 @@ class ViduS3Checkpoint:
         """
         folder = partition_folder(root, model_variant)
         task, variant = model_variant.split("-")
-        backbone = backbone or root / folder / "backbone" / "quantized"
-        refiner = refiner or root / "refiner" / task / "quantized"
+        backbone_sub = "bf16" if backbone_gemm_backend == "bf16" else "quantized"
+        refiner_sub = "bf16" if refiner_gemm_backend == "bf16" else "quantized"
+        backbone = backbone or root / folder / "backbone" / backbone_sub
+        refiner = refiner or root / "refiner" / task / refiner_sub
         if validate:
-            validate_export(backbone, task, variant)
-            validate_export(refiner, task, "refiner")
-        return cls(task, variant, backbone, refiner)
+            validate_export(backbone, task, variant, gemm_backend=backbone_gemm_backend)
+            validate_export(refiner, task, "refiner", gemm_backend=refiner_gemm_backend)
+        return cls(
+            task,
+            variant,
+            backbone,
+            refiner,
+            backbone_gemm_backend=backbone_gemm_backend,
+            refiner_gemm_backend=refiner_gemm_backend,
+        )
 
     def validate(self) -> None:
         """Check the backbone/refiner export manifests and shard files."""
-        validate_export(self.backbone, self.task, self.variant)
-        validate_export(self.refiner, self.task, "refiner")
+        validate_export(self.backbone, self.task, self.variant, gemm_backend=self.backbone_gemm_backend)
+        validate_export(self.refiner, self.task, "refiner", gemm_backend=self.refiner_gemm_backend)
 
 
 def resolve_checkpoint(path, subfolder=None):

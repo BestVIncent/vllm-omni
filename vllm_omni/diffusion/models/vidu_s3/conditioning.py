@@ -159,8 +159,10 @@ def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int,
     raise ValueError("Could not determine Editing source dimensions")
 
 
-def image_size(path: str | Path, label: str = "image") -> tuple[int, int]:
-    path = Path(path)
+def image_size(source: str | Path | Image.Image, label: str = "image") -> tuple[int, int]:
+    if isinstance(source, Image.Image):
+        return ImageOps.exif_transpose(source).size
+    path = Path(source)
     if not path.is_file():
         raise ValueError(f"{label} requires a readable local image: {path}")
     try:
@@ -185,7 +187,7 @@ def canvas_size(side: float, aspect: float) -> tuple[int, int]:
 
 
 def load_image(
-    path: str | Path,
+    source: str | Path | Image.Image,
     size: tuple[int, int] | None = None,
     *,
     resample: Image.Resampling = Image.Resampling.BICUBIC,
@@ -195,13 +197,48 @@ def load_image(
     ``size`` is ``(width, height)``. When omitted the image keeps its own pixel
     dimensions; callers that need the model canvas pass it explicitly.
     """
-    with Image.open(path) as source:
+    if isinstance(source, Image.Image):
         image = ImageOps.exif_transpose(source)
         rgb = np.asarray(
             image.convert("RGB").resize(size or image.size, resample),
             dtype=np.float32,
         )
+    else:
+        with Image.open(source) as opened:
+            image = ImageOps.exif_transpose(opened)
+            rgb = np.asarray(
+                image.convert("RGB").resize(size or image.size, resample),
+                dtype=np.float32,
+            )
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_avatar_reference(
+    source: str | Path | Image.Image,
+    side: float,
+) -> torch.Tensor:
+    """Load and resize an Avatar reference image onto the backbone 16-pixel grid.
+
+    Applies EXIF transposition, composites RGBA alpha over white, validates
+    that the quantized canvas area does not exceed ``2 * side**2`` (matching
+    upstream ``engine/apps/media.py::load_avatar_reference``), and resizes
+    bilinearly to ``[1, 3, 1, H, W]`` in ``[-1, 1]``.
+    """
+    if isinstance(source, Image.Image):
+        image = ImageOps.exif_transpose(source)
+    else:
+        with Image.open(source) as opened:
+            image = ImageOps.exif_transpose(opened).copy()
+    if image.mode == "RGBA":
+        background = Image.new("RGB", image.size, "white")
+        background.paste(image, mask=image.getchannel("A"))
+        image = background
+    else:
+        image = image.convert("RGB")
+    width, height = canvas_size(side, image.width / image.height)
+    if width * height > 2 * side * side:
+        raise ValueError(f"Avatar reference image aspect ratio cannot fit the Backbone grid: {source}")
+    return load_image(image, size=(width, height), resample=Image.Resampling.BILINEAR)
 
 
 def load_video(
@@ -299,6 +336,118 @@ AUDIO_SAMPLE_RATE = 48_000  # DAC operates at 48 kHz
 CHUNK_SAMPLES = 24_000  # 0.5 s = 24 000 samples per body chunk
 CHUNK_TOKENS = 25  # 24000 / 960 = 25 tokens per chunk
 HEAD_TOKENS = 8  # 8000 samples / 960 ≈ 8 tokens for the head window
+DAC_CONTEXT_TOKENS = 5  # 5 overlap tokens for streaming DAC audio encoding
+
+
+def _decode_audio_with_pyav(path: Path, target_sr: int) -> tuple[torch.Tensor, int]:
+    """Decode any container audio stream (MP3/M4A/AAC/MP4/WAV/...) via PyAV."""
+    import av  # noqa: PLC0415
+
+    resolved = str(path.resolve(strict=True))
+    try:
+        container = av.open(resolved)
+    except (OSError, ValueError, av.FFmpegError) as exc:
+        raise OSError(f"Could not open Avatar audio {resolved}: {exc}") from exc
+    chunks: list[np.ndarray] = []
+    try:
+        with container:
+            if not container.streams.audio:
+                raise OSError(f"Avatar audio contains no audio stream: {resolved}")
+            stream = container.streams.audio[0]
+            resampler = av.audio.resampler.AudioResampler(format="fltp", layout="stereo", rate=target_sr)
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    if arr.ndim == 1:
+                        arr = arr[None, :]
+                    chunks.append(arr.astype(np.float32, copy=False))
+            for resampled in resampler.resample(None):
+                arr = resampled.to_ndarray()
+                if arr.ndim == 1:
+                    arr = arr[None, :]
+                chunks.append(arr.astype(np.float32, copy=False))
+    except av.FFmpegError as exc:
+        raise OSError(f"Could not decode Avatar audio {resolved}: {exc}") from exc
+    if not chunks:
+        raise ValueError(f"Avatar audio stream is empty: {resolved}")
+    wave = torch.from_numpy(np.concatenate(chunks, axis=-1)).unsqueeze(0).contiguous()
+    return wave, target_sr
+
+
+def _normalize_waveform_stereo(waveform: np.ndarray | torch.Tensor) -> torch.Tensor:
+    """Normalize a 1D/2D/3D waveform array or tensor to ``[1, 2, T]`` float32."""
+    tensor = (
+        waveform.detach().cpu().float() if isinstance(waveform, torch.Tensor) else torch.as_tensor(waveform).float()
+    )
+    if tensor.ndim == 1:
+        tensor = tensor.unsqueeze(0).unsqueeze(0)
+    elif tensor.ndim == 2:
+        # Accept [C, T] or [T, C]; assume channels <= 8 when disambiguating.
+        if tensor.shape[0] > 8 and tensor.shape[1] <= 8:
+            tensor = tensor.transpose(0, 1)
+        tensor = tensor.unsqueeze(0)
+    elif tensor.ndim == 3:
+        if tensor.shape[0] != 1:
+            raise ValueError(f"Expected batch size 1 waveform, got shape {tuple(tensor.shape)}")
+    else:
+        raise ValueError(f"Unsupported waveform shape {tuple(tensor.shape)}")
+    if tensor.shape[-1] == 0:
+        raise ValueError("Avatar audio waveform is empty")
+    if tensor.shape[1] == 1:
+        tensor = tensor.repeat(1, 2, 1)
+    elif tensor.shape[1] > 2:
+        tensor = tensor[:, :2]
+    return tensor.contiguous()
+
+
+def load_avatar_audio(
+    source: str | Path | tuple[object, int] | dict[str, object],
+    target_sr: int = AUDIO_SAMPLE_RATE,
+) -> torch.Tensor:
+    """Load and resample Avatar driving audio to ``[1, 2, T]`` float32 at ``target_sr`` (48 kHz).
+
+    Supports:
+      - Local file paths (WAV/FLAC/OGG via ``soundfile``, MP3/M4A/AAC/MP4 via PyAV fallback)
+      - In-memory ``(waveform, sample_rate)`` tuples
+      - Dicts ``{"waveform": ..., "sample_rate": ...}`` or ``{"path": ...}``
+
+    Resampling uses the windowed-sinc kernel :func:`sinc_resample` rather than
+    linear interpolation to avoid aliasing artifacts.
+    """
+    if isinstance(source, dict):
+        if "path" in source and source["path"] is not None:
+            return load_avatar_audio(str(source["path"]), target_sr=target_sr)
+        if "waveform" in source and "sample_rate" in source:
+            wave = _normalize_waveform_stereo(source["waveform"])  # type: ignore[arg-type]
+            sr = int(source["sample_rate"])  # type: ignore[arg-type]
+            if sr <= 0:
+                raise ValueError(f"Invalid audio sample_rate: {sr}")
+            return sinc_resample(wave, sr, target_sr).contiguous() if sr != target_sr else wave
+        raise ValueError("Audio dict must contain 'path' or ('waveform', 'sample_rate')")
+
+    if isinstance(source, tuple) and len(source) == 2:
+        raw_wave, raw_sr = source
+        sr = int(raw_sr)
+        if sr <= 0:
+            raise ValueError(f"Invalid audio sample_rate: {sr}")
+        wave = _normalize_waveform_stereo(raw_wave)  # type: ignore[arg-type]
+        return sinc_resample(wave, sr, target_sr).contiguous() if sr != target_sr else wave
+
+    path = Path(source)  # type: ignore[arg-type]
+    if not path.is_file():
+        raise OSError(f"Avatar audio file not found: {path}")
+    try:
+        import soundfile as sf  # noqa: PLC0415
+
+        audio_np, sr = sf.read(str(path), always_2d=True, dtype="float32")
+        wave = _normalize_waveform_stereo(audio_np.T)
+        if sr != target_sr:
+            wave = sinc_resample(wave, int(sr), target_sr).contiguous()
+        return wave
+    except Exception:
+        # Fallback to PyAV for formats unsupported by libsndfile (e.g. MP3/M4A/AAC/MP4).
+        wave, _ = _decode_audio_with_pyav(path, target_sr)
+        return wave
 
 
 def fit_audio(audio: torch.Tensor, duration: float) -> torch.Tensor:
