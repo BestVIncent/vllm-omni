@@ -214,6 +214,11 @@ class ViduS3VideoCodec(nn.Module):
     def device(self) -> torch.device:
         return self.mean.device
 
+    def reset_decode_cache(self) -> None:
+        """Reset causal decoder state before starting a new video request."""
+        self.vae.clear_cache()
+        self.causal_decode_started = False
+
     def load_vae(self, teacher: Path, student: Path) -> OmniAutoencoderKLWan:
         """Build one ``OmniAutoencoderKLWan`` with Wan2.2 encoder + LightVAE decoder."""
         from .weights import load_vidu_s3_vae_weights

@@ -115,6 +115,28 @@ RESOLUTION_PRESETS: dict[str, int] = {
     "1080p": 1440,
 }
 MODEL_VARIANTS = ("avatar-pro", "avatar-mini", "editing-pro", "editing-mini")
+RESIDENT_MODES = ("staged", "resident", "auto")
+_AUTO_RESIDENT_MIN_BYTES = 64 * (1024**3)
+
+
+def _resolve_resident_mode(mode: str, device: torch.device) -> bool:
+    """Resolve ``resident_mode`` ('staged', 'resident', or 'auto') to a boolean."""
+    if mode not in RESIDENT_MODES:
+        raise ValueError(f"resident_mode must be one of {', '.join(RESIDENT_MODES)}, got {mode!r}")
+    if mode == "staged":
+        return False
+    if mode == "resident":
+        return True
+    if not torch.accelerator.is_available() or device.type == "cpu":
+        return False
+    try:
+        mem_info = getattr(torch.accelerator, "get_memory_info", None)
+        if callable(mem_info):
+            _, total_bytes = mem_info(device)
+            return int(total_bytes) >= _AUTO_RESIDENT_MIN_BYTES
+    except Exception:
+        return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +257,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
+        self.resident_mode: str = str(cfg.get("resident_mode", "staged")).lower()
+        self.resident: bool = _resolve_resident_mode(self.resident_mode, self.device)
         self.loaded = False
 
         # Component holders; populated by ensure_loaded().
@@ -287,8 +311,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         With TP every rank builds its T5Gemma shard, because the shards encode
         together. Otherwise rank 0 alone builds T5Gemma; it alone builds the
         Avatar audio encoders in either case, and :meth:`run` broadcasts their
-        outputs. The video stack (VAE, backbone, refiner) loads per stage inside
-        :meth:`run`, because it is too large to keep resident together.
+        outputs. Under ``resident_mode="staged"`` (default), the video stack
+        (VAE, backbone, refiner) loads per stage inside :meth:`run`; under
+        ``resident_mode="resident"``, all video components load once and remain
+        resident across requests.
         """
         if self.loaded:
             return
@@ -318,6 +344,14 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+
+        if self.resident:
+            if self.vae is None:
+                self.vae = self.load_vae()
+            if self.backbone is None:
+                self.backbone = self.load_backbone()
+            if self.refiner is None:
+                self.refiner = self.load_refiner()
 
         # Mark every parameter optional so the loader skips the strict check.
         for param in self.parameters():
@@ -436,12 +470,20 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             )
         intervals = [(s.start, s.end) for s in segments]
 
-        # ── stage: media encode (VAE only) ────────────────────────────────────
-        # One stage at a time: the VAE is released before the backbone loads,
-        # so the two never share a card.
+        # ── stage: media encode (VAE) ─────────────────────────────────────────
+        # In staged mode the VAE is released before the backbone loads; in
+        # resident mode the resident VAE is reused directly.
         avatar_reference_timeline: tuple[AvatarReferenceChange, ...] = ()
         avatar_ref_latents: dict[int, torch.Tensor] = {}
-        vae = self.load_vae()
+        if self.resident:
+            if self.vae is None:
+                self.vae = self.load_vae()
+            vae = self.vae
+            reset_vae = getattr(vae, "reset_decode_cache", None)
+            if callable(reset_vae):
+                reset_vae()
+        else:
+            vae = self.load_vae()
         try:
             if task == "avatar":
                 portrait_source = (
@@ -497,23 +539,32 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 # source frame. The refiner's 2x canvas belongs to Avatar's HR
                 # portrait only: a reference encoded at that size quadruples its
                 # token count and pushes the backbone prefill out of distribution.
+                ref_sources = (
+                    payload["reference_image_data"]
+                    if payload.get("reference_image_data") is not None
+                    else payload["reference_image_paths"]
+                )
                 reference_pixels = [
-                    load_image(path, size=canvas_size(side, aspect), resample=Image.Resampling.BILINEAR).to(self.device)
-                    for path, aspect in zip(payload["reference_image_paths"], payload["reference_aspects"])
+                    load_image(src_ref, size=canvas_size(side, aspect), resample=Image.Resampling.BILINEAR).to(
+                        self.device
+                    )
+                    for src_ref, aspect in zip(ref_sources, payload["reference_aspects"])
                 ]
                 src_latent = vae.encode(src)
                 ref_latents = tuple(vae.encode(pixels, image=True) for pixels in reference_pixels)
                 reference = None
         finally:
-            del vae
-            self.release()
+            if not self.resident:
+                del vae
+                self.release()
 
-        # ── stage: backbone denoise (backbone only) ───────────────────────────
+        # ── stage: backbone denoise ──────────────────────────────────────────
         # Avatar refines against the HR portrait from the first window; Editing
         # chains the previous decoded frame, so its reference comes from decode.
         if task == "avatar":
             reference = ref_latent
-        self.backbone = self.load_backbone()
+        if not self.resident or self.backbone is None:
+            self.backbone = self.load_backbone()
         try:
             windows = self.run_backbone(
                 task=task,
@@ -531,8 +582,9 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             )
             windows = [window.cpu() for window in windows]
         finally:
-            self.backbone = None
-            self.release()
+            if not self.resident:
+                self.backbone = None
+                self.release()
 
         # ── stage: refiner + causal VAE decode ────────────────────────────────
         output_rank = group.rank == 0
@@ -573,15 +625,21 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         """Refine and causally decode every backbone window.
 
         Returns the watermarked frames on the output rank and nothing elsewhere.
-        The refiner and the VAE load inside the guarded region, so a failure
-        while loading either still releases whatever is already resident.
+        In staged mode, the refiner and VAE load inside the guarded region and
+        release afterwards; in resident mode they stay loaded across requests.
         """
         video_frames: list[torch.Tensor] = []
         start = 0
         remaining = num_frames
         try:
-            self.refiner = self.load_refiner()
-            self.vae = self.load_vae()
+            if not self.resident or self.refiner is None:
+                self.refiner = self.load_refiner()
+            if not self.resident or self.vae is None:
+                self.vae = self.load_vae()
+            else:
+                reset_vae = getattr(self.vae, "reset_decode_cache", None)
+                if callable(reset_vae):
+                    reset_vae()
             for i, lr in enumerate(windows):
                 lr = lr.to(self.device)
                 if task == "avatar":
@@ -610,8 +668,9 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                     remaining -= n
                 start += lr.size(2)
         finally:
-            self.refiner = self.vae = None
-            self.release()
+            if not self.resident:
+                self.refiner = self.vae = None
+                self.release()
         return video_frames
 
     def run_backbone(
@@ -791,6 +850,38 @@ def _dedupe_avatar_reference_timeline(
     return sources, indexed_timeline
 
 
+def _timeline_guides_to_reference_changes(
+    guides: list[dict],
+    duration: float,
+) -> tuple[AvatarReferenceChange, ...]:
+    """Convert OpenAI ``multi_modal_data['timeline_guides']`` entries into Avatar reference changes.
+
+    Each guide carries ``{"frame_index": int, "image": PIL.Image | Path | str, ...}``.
+    Guides at the same ``frame_index`` are grouped into one reference set (up to 3 images).
+    """
+    grouped: dict[int, list] = {}
+    for idx, guide in enumerate(guides):
+        if not isinstance(guide, dict) or "frame_index" not in guide:
+            raise OmniClientError(f"timeline_guides[{idx}] requires frame_index")
+        frame_index = guide["frame_index"]
+        if isinstance(frame_index, bool) or not isinstance(frame_index, int) or frame_index < 0:
+            raise OmniClientError(f"Vidu S3 Avatar timeline_guides[{idx}].frame_index must be a nonnegative integer")
+        if guide.get("video") is not None:
+            raise OmniClientError("Vidu S3 Avatar timeline_guides supports image guides only, not video")
+        image = guide.get("image")
+        if image is None:
+            continue
+        bucket = grouped.setdefault(frame_index, [])
+        if len(bucket) >= 3:
+            raise OmniClientError(f"Vidu S3 Avatar supports at most 3 reference images at frame_index={frame_index}")
+        bucket.append(image)
+    raw_items = [{"start": frame_idx / 24.0, "images": imgs} for frame_idx, imgs in sorted(grouped.items())]
+    try:
+        return parse_avatar_reference_timeline(raw_items, duration)
+    except (OSError, ValueError) as exc:
+        raise OmniClientError(str(exc)) from exc
+
+
 def build_payload(
     request: DiffusionRequestBatch,
     task: str,
@@ -803,6 +894,7 @@ def build_payload(
     text: str = prompt_obj if isinstance(prompt_obj, str) else (prompt_obj.get("prompt") or "")
     if not text.strip():
         raise OmniClientError("Vidu S3 requires a non-empty text prompt")
+    mm_data: dict = (prompt_obj.get("multi_modal_data") or {}) if isinstance(prompt_obj, dict) else {}
     sp = request.sampling_params
     if sp.num_outputs_per_prompt != 1:
         raise OmniClientError("Vidu S3 supports one output per request")
@@ -842,16 +934,58 @@ def build_payload(
             )
         if (num_frames - 1) % 12:
             raise OmniClientError("Avatar num_frames must be 1 + 12*N at 24 FPS")
-        for key in ("image_path", "audio_path"):
-            if not extra.get(key):
-                raise OmniClientError(f"Avatar requires extra_args.{key}")
-        image_path = Path(extra["image_path"]).resolve()
-        width, height = image_size(image_path, "Avatar portrait")
+
+        # Portrait image: standard multi_modal_data["image"] takes precedence over extra_args.image_path.
+        mm_image = mm_data.get("image")
+        mm_extra_refs: list = []
+        image_data = None
+        image_path_str: str | None = None
+        if mm_image is not None:
+            if isinstance(mm_image, (list, tuple)):
+                if not mm_image:
+                    raise OmniClientError("Avatar requires a portrait image")
+                portrait_item = mm_image[0]
+                mm_extra_refs = list(mm_image[1:])
+            else:
+                portrait_item = mm_image
+            if isinstance(portrait_item, Image.Image):
+                image_data = portrait_item.copy()
+                width, height = image_size(image_data, "Avatar portrait")
+            else:
+                image_path = Path(portrait_item).resolve()
+                width, height = image_size(image_path, "Avatar portrait")
+                image_path_str = str(image_path)
+        else:
+            if not extra.get("image_path"):
+                raise OmniClientError("Avatar requires extra_args.image_path")
+            image_path = Path(extra["image_path"]).resolve()
+            width, height = image_size(image_path, "Avatar portrait")
+            image_path_str = str(image_path)
+
+        # Driving audio: standard multi_modal_data["audio"] takes precedence over extra_args.audio_path.
+        mm_audio = mm_data.get("audio")
+        audio_data = None
+        audio_path_str: str | None = None
+        if mm_audio is not None:
+            if isinstance(mm_audio, list):
+                if len(mm_audio) != 1:
+                    raise OmniClientError("Avatar requires exactly one driving audio track")
+                mm_audio = mm_audio[0]
+            if isinstance(mm_audio, (str, Path)):
+                audio_path_str = str(Path(mm_audio).resolve())
+            else:
+                audio_data = mm_audio
+        else:
+            if not extra.get("audio_path"):
+                raise OmniClientError("Avatar requires extra_args.audio_path")
+            audio_path_str = str(Path(extra["audio_path"]).resolve())
+
         duration = (num_frames - 1) / 24.0
         side = float(RESOLUTION_PRESETS[resolution])
 
         ref_timeline_input = extra.get("reference_timeline")
         static_refs = extra.get("reference_image_paths")
+        timeline_guides = mm_data.get("timeline_guides")
         if ref_timeline_input is not None and static_refs:
             raise OmniClientError("Avatar accepts either reference_timeline or reference_image_paths, not both")
         if ref_timeline_input is not None:
@@ -859,39 +993,67 @@ def build_payload(
                 changes = parse_avatar_reference_timeline(ref_timeline_input, duration)
             except (OSError, ValueError) as exc:
                 raise OmniClientError(str(exc)) from exc
+        elif timeline_guides:
+            changes = _timeline_guides_to_reference_changes(timeline_guides, duration)
         elif static_refs:
             try:
                 changes = parse_avatar_reference_timeline([{"start": 0.0, "images": list(static_refs)}], duration)
             except (OSError, ValueError) as exc:
                 raise OmniClientError(str(exc)) from exc
+        elif mm_extra_refs:
+            try:
+                changes = parse_avatar_reference_timeline([{"start": 0.0, "images": mm_extra_refs}], duration)
+            except (OSError, ValueError) as exc:
+                raise OmniClientError(str(exc)) from exc
         else:
             changes = ()
         avatar_reference_sources, avatar_reference_timeline = _dedupe_avatar_reference_timeline(changes, side)
-        return {
+        payload: dict = {
             "task": "avatar",
             "text": text,
             "seed": seed,
             "num_frames": num_frames,
             "resolution": resolution,
             "aspect": width / height,
-            "image_path": str(image_path),
-            "audio_path": str(Path(extra["audio_path"]).resolve()),
+            "image_path": image_path_str,
+            "image_data": image_data,
+            "audio_path": audio_path_str,
+            "audio_data": audio_data,
             "avatar_reference_sources": avatar_reference_sources,
             "avatar_reference_timeline": avatar_reference_timeline,
         }
+        return payload
     else:
-        if not extra.get("video_path"):
+        mm_video = mm_data.get("video")
+        if mm_video is not None and isinstance(mm_video, (str, Path)):
+            video_path = Path(mm_video).resolve()
+        elif extra.get("video_path"):
+            video_path = Path(extra["video_path"]).resolve()
+        else:
             raise OmniClientError("Editing requires extra_args.video_path")
-        refs = extra.get("reference_image_paths", [])
-        if not 1 <= len(refs) <= 2:
+
+        mm_refs = mm_data.get("image")
+        if mm_refs is not None:
+            refs_list = list(mm_refs) if isinstance(mm_refs, (list, tuple)) else [mm_refs]
+        else:
+            refs_list = list(extra.get("reference_image_paths", []))
+        if not 1 <= len(refs_list) <= 2:
             raise OmniClientError("Editing requires 1 or 2 reference_image_paths")
-        video_path = Path(extra["video_path"]).resolve()
-        reference_paths = [Path(p).resolve() for p in refs]
-        # Read the reference geometry here so an unreadable image fails the
-        # request instead of the stage, and so both ranks size the same canvas.
+
+        reference_paths: list[str] = []
+        reference_data: list = []
+        has_pil_refs = any(isinstance(item, Image.Image) for item in refs_list)
         reference_aspects = []
-        for path in reference_paths:
-            ref_width, ref_height = image_size(path, "Editing reference")
+        for item in refs_list:
+            if isinstance(item, Image.Image):
+                ref_img = item.copy()
+                ref_width, ref_height = image_size(ref_img, "Editing reference")
+                reference_data.append(ref_img)
+            else:
+                path = Path(item).resolve()
+                ref_width, ref_height = image_size(path, "Editing reference")
+                reference_paths.append(str(path))
+                reference_data.append(str(path))
             reference_aspects.append(ref_width / ref_height)
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
         width, height, num_frames = probe_editing_source(video_path, num_frames if num_frames > 1 else None)
@@ -904,7 +1066,8 @@ def build_payload(
             "aspect": width / height,
             "video_path": str(video_path),
             "source_size": (width, height),
-            "reference_image_paths": [str(path) for path in reference_paths],
+            "reference_image_paths": reference_paths,
+            "reference_image_data": reference_data if has_pil_refs else None,
             "reference_aspects": reference_aspects,
         }
 

@@ -320,6 +320,28 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "video_generation_defaults_builder": get_pan2_video_generation_defaults,
     },
+    # Vidu S3 owns its 16-pixel canvas_size geometry for portrait and reference images.
+    "ViduS3Pipeline": {
+        "extra_body_params": frozenset(
+            {
+                "backbone_resolution",
+                "duration",
+                "image_path",
+                "audio_path",
+                "video_path",
+                "reference_image_paths",
+                "reference_timeline",
+            }
+        ),
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+        "video_generation_defaults_builder": lambda _extra: VideoGenerationDefaults(
+            width=512,
+            height=512,
+            num_frames=25,
+            num_inference_steps=3,
+            fps=24.0,
+        ),
+    },
     **{
         model_class_name: {
             "extra_body_params": LTX_EXTRA_BODY_PARAMS,
