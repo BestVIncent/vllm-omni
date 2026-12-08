@@ -1,0 +1,53 @@
+# Vidu S3 Avatar: Disaggregated 8-GPU (4+4) real-time streaming deployment.
+# Mirrors upstream configs/engine/avatar_infer.yaml:
+#   - Stage 0 (GPUs 4-7): Audio encoders (DAC + Wav2Vec2) + Avatar Backbone (Pro TP4 or Mini CP4).
+#   - Stage 1 (GPUs 0-3): Avatar Refiner (CP4) + Wan2.2/LightVAE causal streaming decoder.
+pipeline: vidu_s3_avatar_disagg
+async_chunk: true
+trust_remote_code: true
+distributed_executor_backend: mp
+
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
+stages:
+  - stage_id: 0
+    stage_type: diffusion
+    model_arch: ViduS3AvatarBackbonePipeline
+    devices: "4,5,6,7"
+    max_num_seqs: 1
+    enforce_eager: true
+    parallel_config:
+      tensor_parallel_size: 4
+      ulysses_degree: 1
+    model_config:
+      model_variant: avatar-pro
+      attention_backend: auto
+      resident_mode: resident
+    output_connectors:
+      to_stage_1: shared_memory_connector
+    default_sampling_params:
+      seed: 42
+      fps: 24
+
+  - stage_id: 1
+    stage_type: diffusion
+    model_arch: ViduS3AvatarRefinerPipeline
+    devices: "0,1,2,3"
+    max_num_seqs: 1
+    enforce_eager: true
+    final_output: true
+    final_output_type: video
+    parallel_config:
+      tensor_parallel_size: 1
+      ulysses_degree: 4
+    model_config:
+      model_variant: avatar-pro
+      attention_backend: auto
+      resident_mode: resident
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    default_sampling_params:
+      seed: 42
+      fps: 24

@@ -44,9 +44,10 @@ from __future__ import annotations
 import gc
 import os
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import ClassVar
+from types import SimpleNamespace
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -58,12 +59,18 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.interaction.mixin import InteractionMixin
+from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudioOutput, SupportImageInput
+from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 from .conditioning import (
+    AUDIO_SAMPLE_RATE,
+    CHUNK_SAMPLES,
     DacAudioVAE,
     Wav2Vec2Encoder,
     build_avatar_audio,
@@ -75,7 +82,15 @@ from .conditioning import (
     load_video,
     probe_editing_source,
 )
+from .interaction import VIDU_S3_STREAM_STATE_KEY
 from .layers import validate_attention_backend, validate_i0_renoise_t
+from .streaming import (
+    MUX_LEAD_SAMPLES,
+    AsyncPromptUpdater,
+    StreamingAudioBuffer,
+    StreamingAvatarAudioEncoder,
+    ViduS3AvatarStreamState,
+)
 from .utils import (
     AvatarReferenceChange,
     ViduS3AvatarBackboneRequest,
@@ -144,9 +159,11 @@ def _resolve_resident_mode(mode: str, device: torch.device) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def vidu_s3_post_process(output: tuple[bytes, int | None], output_type: str = "np") -> dict:
-    """Convert (mp4_bytes, sample_rate|None) to a standard DiffusionOutput payload."""
+def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: str = "np") -> dict:
+    """Convert (mp4_bytes, sample_rate|None) or a streaming chunk dict to DiffusionOutput payload."""
     del output_type
+    if isinstance(output, dict):
+        return output
     video_bytes, sample_rate = output
     result: dict = {"video": [video_bytes], "fps": 24}
     if sample_rate is not None:
@@ -164,7 +181,7 @@ def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
 # ---------------------------------------------------------------------------
 
 
-class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAudioOutput):
+class ViduS3Pipeline(InteractionMixin, nn.Module, SupportImageInput, SupportAudioInput, SupportAudioOutput):
     """Vidu S3 Avatar / Editing pipeline.
 
     **Loading.**  ``__init__`` only validates the configuration and reads
@@ -194,10 +211,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     """
 
     supports_request_batch: ClassVar[bool] = False
-    supports_step_execution: ClassVar[bool] = False
+    supports_step_execution: ClassVar[bool] = True
+    denoise_step_updates_state: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
+    audio_sample_rate: ClassVar[int] = AUDIO_SAMPLE_RATE
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
@@ -257,7 +276,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
-        self.resident_mode: str = str(cfg.get("resident_mode", "staged")).lower()
+        default_resident_mode = "resident" if (od_config.step_execution or od_config.streaming_output) else "staged"
+        self.resident_mode: str = str(cfg.get("resident_mode", default_resident_mode)).lower()
         self.resident: bool = _resolve_resident_mode(self.resident_mode, self.device)
         self.loaded = False
 
@@ -745,6 +765,379 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             self.backbone.reset()
         return outputs
 
+    # ── real-time streaming (SupportsSamplingStep + SupportsInteractionApply) ──
+
+    def encode_single_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode one prompt string into ``(embed, mask)`` for mid-stream updates."""
+        if self.text_encoder_sharded:
+            embeds, masks = encode_prompts(self.tokenizer, self.text_encoder, [prompt])
+        else:
+            group = get_world_group()
+            embeds, masks = run_on_rank_zero(
+                group,
+                lambda: encode_prompts(self.tokenizer, self.text_encoder, [prompt]),
+            )
+        return embeds[0], masks[0]
+
+    def encode_avatar_reference_image(self, image_source: Any, side: float) -> torch.Tensor:
+        """Encode one live Avatar reference image onto the backbone latent grid."""
+        if self.vae is None:
+            self.vae = self.load_vae()
+        pixels = load_avatar_reference(image_source, side).to(self.device)
+        return self.vae.encode(pixels, image=True)
+
+    def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
+        """Return frame/latent counts for the upcoming Avatar streaming chunk."""
+        is_first = state.chunk_index == 0
+        return ChunkMediaSpec(
+            num_media_frames=13 if is_first else 12,
+            fps=24.0,
+            num_latent_frames=4 if is_first else 3,
+        )
+
+    def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
+        """Initialize one stateful Avatar streaming session (prefill chunk 0)."""
+        del kwargs
+        self.ensure_loaded()
+        if self.task != "avatar":
+            raise ValueError("Real-time chunked streaming is supported for Vidu S3 Avatar only")
+
+        group = get_world_group()
+        synthetic_req = SimpleNamespace(prompts=[state.prompt], sampling_params=state.sampling)
+        try:
+            payload = run_on_rank_zero(
+                group,
+                lambda: build_payload(
+                    synthetic_req,  # type: ignore[arg-type]
+                    self.task,
+                    max_num_frames=self.max_num_frames,
+                    allow_missing_audio=True,
+                ),
+                client_error=OmniClientError,
+            )
+        except INPUT_ERRORS as exc:
+            raise OmniClientError(str(exc)) from exc
+
+        extra = getattr(state.sampling, "extra_args", {}) or {}
+        has_explicit_length = state.sampling.num_frames not in (None, 1) or extra.get("duration") is not None
+        has_static_audio = payload.get("audio_data") is not None or payload.get("audio_path") is not None
+        if extra.get("open_ended") or (not has_explicit_length and not has_static_audio):
+            total_body_chunks: int | None = None
+        else:
+            total_body_chunks = (payload["num_frames"] - 1) // 12
+
+        side = float(RESOLUTION_PRESETS[payload["resolution"]])
+        w, h = canvas_size(side, payload["aspect"])
+        duration = (payload["num_frames"] - 1) / 24.0
+
+        # Ensure video components are loaded and caches are clean for this session.
+        if self.vae is None:
+            self.vae = self.load_vae()
+        reset_vae = getattr(self.vae, "reset_decode_cache", None)
+        if callable(reset_vae):
+            reset_vae()
+        if self.backbone is None:
+            self.backbone = self.load_backbone()
+        if self.refiner is None:
+            self.refiner = self.load_refiner()
+
+        # Encode prompt timeline (initial prompt at index 0).
+        segments = parse_prompt_timeline(payload["text"], duration=max(1.0, duration + 0.5))
+        prompts = [s.prompt for s in segments]
+        if self.text_encoder_sharded:
+            prompt_embeds, prompt_masks = encode_prompts(self.tokenizer, self.text_encoder, prompts)
+        else:
+            prompt_embeds, prompt_masks = run_on_rank_zero(
+                group,
+                lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts),
+            )
+        intervals = [(s.start, s.end) for s in segments]
+
+        # Encode initial portrait (LR for backbone, 2x HR for refiner) and initial reference timeline.
+        portrait_source = payload.get("image_data") if payload.get("image_data") is not None else payload["image_path"]
+        img_lr = load_image(portrait_source, size=(w, h)).to(self.device)
+        img_hr = load_image(portrait_source, size=(2 * w, 2 * h)).to(self.device)
+        cond_latent = self.vae.encode(img_lr, image=True)
+        hr_reference = self.vae.encode(img_hr, image=True)
+
+        ref_latents_by_index: dict[int, torch.Tensor] = {}
+        for ref_idx, ref_src in enumerate(payload.get("avatar_reference_sources", [])):
+            ref_pixels = load_avatar_reference(ref_src, side).to(self.device)
+            ref_latents_by_index[ref_idx] = self.vae.encode(ref_pixels, image=True)
+        reference_timeline = tuple(
+            AvatarReferenceChange(float(entry["start"]), tuple(entry["image_indices"]))
+            for entry in payload.get("avatar_reference_timeline", ())
+        )
+        initial_refs: tuple[torch.Tensor, ...] = ()
+        for change in reference_timeline:
+            if change.start <= 0.0:
+                initial_refs = tuple(ref_latents_by_index[idx] for idx in change.images)
+
+        # Initialize incremental audio encoder & streaming ring buffer.
+        audio_buffer = StreamingAudioBuffer()
+        if has_static_audio:
+            audio_source = payload.get("audio_data") if payload.get("audio_data") is not None else payload["audio_path"]
+            wave = load_avatar_audio(audio_source)
+            if total_body_chunks is not None:
+                samples = total_body_chunks * CHUNK_SAMPLES
+                if wave.size(-1) < samples:
+                    raise OmniClientError("Audio shorter than requested video duration")
+                wave = wave[..., :samples]
+            audio_buffer.append_waveform(wave)
+            audio_buffer.mark_finished()
+
+        audio_encoder: StreamingAvatarAudioEncoder | None = None
+        if group.rank_in_group == 0:
+            audio_encoder = StreamingAvatarAudioEncoder(self.audio_vae, self.speech_encoder, device=self.device)
+
+        def _encode_head_cpu() -> tuple[torch.Tensor, torch.Tensor]:
+            assert audio_encoder is not None
+            a_ref, s_cond = audio_encoder.encode_head()
+            return a_ref.cpu(), s_cond.cpu()
+
+        head_audio_cpu, head_speech_cpu = run_on_rank_zero(group, _encode_head_cpu)
+        head_audio = head_audio_cpu.to(self.device)
+        head_speech = head_speech_cpu.to(self.device)
+
+        # Run Avatar backbone prefill (chunk 0).
+        resolution = (int(cond_latent.shape[-2]) * 16, int(cond_latent.shape[-1]) * 16)
+        self.backbone.reset()
+        prefill_req = ViduS3AvatarBackboneRequest(
+            resolution=resolution,
+            duration=duration,
+            seed=payload["seed"],
+            cond_video_latent=cond_latent,
+            audio_ref=head_audio,
+            speech_cond=head_speech,
+            references=initial_refs,
+            mode="prefill",
+            prompt=prompt_embeds[0],
+            prompt_mask=prompt_masks[0],
+            cache_references=True,
+        )
+        head_latent = self.backbone.infer(prefill_req)
+
+        # Background async prompt encoder on single-rank launches; multi-rank encodes
+        # synchronously in lockstep at chunk boundaries to keep collectives ordered.
+        prompt_updater: AsyncPromptUpdater | None = None
+        if group.world_size == 1 and self.tokenizer is not None and self.text_encoder is not None:
+
+            def _encode_local(text_val: str) -> tuple[torch.Tensor, torch.Tensor]:
+                embs, msks = encode_prompts(self.tokenizer, self.text_encoder, [text_val])
+                return embs[0], msks[0]
+
+            prompt_updater = AsyncPromptUpdater(
+                _encode_local,
+                prompts[0],
+                (prompt_embeds[0], prompt_masks[0]),
+            )
+
+        stream_state = ViduS3AvatarStreamState(
+            resolution=resolution,
+            side=side,
+            seed=payload["seed"],
+            total_body_chunks=total_body_chunks,
+            cond_latent=cond_latent,
+            hr_reference=hr_reference,
+            audio_encoder=audio_encoder,  # type: ignore[arg-type]
+            audio_buffer=audio_buffer,
+            active_prompt_embed=prompt_embeds[0],
+            active_prompt_mask=prompt_masks[0],
+            prompt_updater=prompt_updater,
+            head_latent=head_latent,
+            active_references=initial_refs,
+            reference_timeline=reference_timeline,
+            reference_latents_by_index=ref_latents_by_index,
+            prompt_timeline_embeds=prompt_embeds,
+            prompt_timeline_masks=prompt_masks,
+            prompt_timeline_intervals=intervals,
+        )
+        state.extra[VIDU_S3_STREAM_STATE_KEY] = stream_state
+        state.latents = head_latent
+        state.prompt_embeds = prompt_embeds[0]
+        state.prompt_embeds_mask = prompt_masks[0]
+        state.chunk_index = 0
+        state.step_in_chunk = 0
+        state.chunk_num_steps = 1
+        state.total_chunks = total_body_chunks if total_body_chunks is not None else 1
+        state.timesteps = torch.arange(state.total_chunks, dtype=torch.long)
+        state.step_index = 0
+        return state
+
+    def denoise_step(
+        self,
+        input_batch: InputBatch,
+        *,
+        states: Sequence[StepRequestState] | None = None,
+    ) -> dict[str, Exception | None]:
+        """Run one complete 0.5 s Avatar backbone body chunk per active request."""
+        del input_batch
+        if not states:
+            return {}
+        group = get_world_group()
+        results: dict[str, Exception | None] = {}
+        for state in states:
+            try:
+                stream = state.extra.get(VIDU_S3_STREAM_STATE_KEY)
+                if not isinstance(stream, ViduS3AvatarStreamState):
+                    raise RuntimeError("Vidu S3 Avatar denoise_step requires prepare_encode first")
+                if self.backbone is None:
+                    raise RuntimeError("Vidu S3 Avatar backbone is not loaded")
+
+                chunk_t = stream.chunk_index * 0.5
+
+                # Advance offline prompt timeline if multiple segments exist.
+                if len(stream.prompt_timeline_intervals) > 1:
+                    next_idx = stream.prompt_timeline_idx
+                    while (
+                        next_idx + 1 < len(stream.prompt_timeline_intervals)
+                        and stream.prompt_timeline_intervals[next_idx + 1][0] <= chunk_t
+                    ):
+                        next_idx += 1
+                    if next_idx != stream.prompt_timeline_idx:
+                        stream.prompt_timeline_idx = next_idx
+                        stream.active_prompt_embed = stream.prompt_timeline_embeds[next_idx]
+                        stream.active_prompt_mask = stream.prompt_timeline_masks[next_idx]
+                        stream.prompt_dirty = True
+
+                # Advance offline reference timeline while preserving tuple identity between switches.
+                if stream.reference_timeline:
+                    matching = [
+                        c
+                        for c in stream.reference_timeline
+                        if (stream.chunk_index > 0 and (stream.chunk_index - 1) * 0.5 < c.start <= chunk_t)
+                    ]
+                    if matching:
+                        latest = matching[-1]
+                        stream.active_references = tuple(
+                            stream.reference_latents_by_index[idx] for idx in latest.images
+                        )
+
+                # Poll async prompt encoder if an encoding finished between boundaries.
+                if stream.prompt_updater is not None:
+                    _, encoding, _ = stream.prompt_updater.poll()
+                    if encoding is not None:
+                        stream.active_prompt_embed, stream.active_prompt_mask = encoding
+                        stream.prompt_dirty = True
+
+                # Pop one 0.5 s audio chunk (rank 0 owns audio buffer/encoder and broadcasts).
+                def _pop_and_encode_audio() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                    wave = stream.audio_buffer.pop_chunk(pad_silence_if_empty=True)
+                    if wave is None:
+                        wave = torch.zeros((1, 2, CHUNK_SAMPLES), dtype=torch.float32)
+                    a_ref, s_cond = stream.audio_encoder.encode_body_chunk(wave)
+                    return a_ref.cpu(), s_cond.cpu(), wave[0].cpu()
+
+                audio_ref_cpu, speech_cond_cpu, mux_audio = run_on_rank_zero(group, _pop_and_encode_audio)
+                audio_ref = audio_ref_cpu.to(self.device)
+                speech_cond = speech_cond_cpu.to(self.device)
+
+                supply_prompt = stream.prompt_dirty
+                stream.prompt_dirty = False
+
+                req = ViduS3AvatarBackboneRequest(
+                    resolution=stream.resolution,
+                    seed=stream.seed,
+                    audio_ref=audio_ref,
+                    speech_cond=speech_cond,
+                    references=stream.active_references,
+                    mode="decode",
+                    prompt=stream.active_prompt_embed if supply_prompt else None,
+                    prompt_mask=stream.active_prompt_mask if supply_prompt else None,
+                    cache_references=True,
+                )
+                body_latent = self.backbone.infer(req)
+
+                is_first = stream.head_latent is not None
+                if stream.head_latent is not None:
+                    window = torch.cat((stream.head_latent, body_latent), dim=2)
+                    stream.head_latent = None
+                else:
+                    window = body_latent
+
+                stream.pending_window_latent = window
+                stream.pending_audio_ref = audio_ref
+                stream.pending_mux_audio = mux_audio
+                stream.pending_is_first = is_first
+
+                state.latents = window
+                state.step_in_chunk += 1
+                state.step_index += 1
+                results[state.request_id] = None
+            except Exception as exc:
+                results[state.request_id] = exc
+        return results
+
+    def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
+        """Refine and causally decode the latest 0.5 s Avatar chunk."""
+        del kwargs
+        stream = state.extra.get(VIDU_S3_STREAM_STATE_KEY)
+        if not isinstance(stream, ViduS3AvatarStreamState):
+            raise RuntimeError("Vidu S3 Avatar post_decode requires an active streaming session")
+        if self.refiner is None or self.vae is None:
+            raise RuntimeError("Vidu S3 Avatar refiner and VAE must be loaded before post_decode")
+        if stream.pending_window_latent is None or stream.pending_audio_ref is None or stream.pending_mux_audio is None:
+            raise RuntimeError("Vidu S3 Avatar post_decode called without a denoised chunk")
+
+        window = stream.pending_window_latent
+        audio_ref = stream.pending_audio_ref
+        mux_audio = stream.pending_mux_audio
+        is_first = stream.pending_is_first
+        stream.pending_window_latent = None
+        stream.pending_audio_ref = None
+        stream.pending_mux_audio = None
+        stream.pending_is_first = False
+
+        refiner_req = ViduS3AvatarRefinerRequest(
+            video_latent=window.to(self.device),
+            audio_ref=audio_ref.to(self.device),
+            reference_latent=stream.hr_reference,
+            latent_start=stream.latent_start,
+            seed=stream.seed,
+        )
+        refined = self.refiner.infer(refiner_req)
+        frames = self.vae.decode_chunk(refined)
+        # Update rolling HR reference BEFORE watermarking so the stamp never feeds back.
+        stream.hr_reference = self.vae.encode(frames[:, :, -1:], image=True)
+        stream.latent_start += int(window.shape[2])
+        stream.chunk_index += 1
+
+        state.chunk_index += 1
+        state.step_in_chunk = 0
+        if stream.total_body_chunks is None:
+            if stream.audio_buffer.finished and stream.audio_buffer.buffered_samples == 0:
+                state.total_chunks = state.chunk_index
+            else:
+                state.total_chunks = state.chunk_index + 1
+                state.timesteps = torch.arange(state.total_chunks, dtype=torch.long)
+
+        output_rank = get_world_group().rank == 0
+        if not output_rank:
+            return DiffusionOutput(output=None, post_process_func=vidu_s3_post_process)
+
+        watermarked = watermark_frames(frames)
+        frames_uint8 = watermarked[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu().numpy()
+        wave = F.pad(mux_audio, (MUX_LEAD_SAMPLES, 0)) if is_first else mux_audio
+        payload = {
+            "video": [frames_uint8],
+            "audio": [wave.cpu().float().numpy()],
+            "audio_sample_rate": AUDIO_SAMPLE_RATE,
+            "fps": 24,
+        }
+        return DiffusionOutput(output=payload, post_process_func=vidu_s3_post_process)
+
+    def release_step_request(self, state: StepRequestState) -> None:
+        """Release per-session streaming resources and clear KV/VAE caches."""
+        stream = state.extra.pop(VIDU_S3_STREAM_STATE_KEY, None)
+        if isinstance(stream, ViduS3AvatarStreamState):
+            stream.close()
+        if self.backbone is not None:
+            self.backbone.reset()
+        if self.vae is not None:
+            reset_vae = getattr(self.vae, "reset_decode_cache", None)
+            if callable(reset_vae):
+                reset_vae()
+
 
 # ---------------------------------------------------------------------------
 # Module-level helpers
@@ -756,8 +1149,12 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("Vidu S3 requires BF16")
     if od_config.task_type not in (None, "avatar", "editing"):
         raise ValueError("Vidu S3 task_type must be 'avatar' or 'editing'")
+    cfg = getattr(od_config, "model_config", None) or {}
+    variant_str = str(cfg.get("model_variant", "avatar-pro"))
+    resolved_task = od_config.task_type or variant_str.split("-", 1)[0]
     unsupported = {
-        "step execution": od_config.step_execution,
+        "step execution (editing)": resolved_task == "editing"
+        and (od_config.step_execution or od_config.streaming_output),
         "batching (max_num_seqs > 1)": od_config.max_num_seqs != 1,
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
@@ -887,6 +1284,7 @@ def build_payload(
     task: str,
     *,
     max_num_frames: int = DEFAULT_MAX_AVATAR_FRAMES,
+    allow_missing_audio: bool = False,
 ) -> dict:
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
@@ -975,10 +1373,10 @@ def build_payload(
                 audio_path_str = str(Path(mm_audio).resolve())
             else:
                 audio_data = mm_audio
-        else:
-            if not extra.get("audio_path"):
-                raise OmniClientError("Avatar requires extra_args.audio_path")
+        elif extra.get("audio_path"):
             audio_path_str = str(Path(extra["audio_path"]).resolve())
+        elif not allow_missing_audio:
+            raise OmniClientError("Avatar requires extra_args.audio_path")
 
         duration = (num_frames - 1) / 24.0
         side = float(RESOLUTION_PRESETS[resolution])
