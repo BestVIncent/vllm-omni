@@ -19,6 +19,11 @@ from vllm_omni.diffusion.models.hy_nomas.interaction import (
     HyNomasCameraInteractionHandler,
     HyNomasPromptInteractionHandler,
 )
+from vllm_omni.diffusion.models.vidu_s3.interaction import (
+    ViduS3AudioInteractionHandler,
+    ViduS3PromptInteractionHandler,
+    ViduS3ReferenceInteractionHandler,
+)
 
 STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     "HyNomasPipeline": {
@@ -47,5 +52,12 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     # handler switches embeddings immediately (no cross-length interpolation).
     "TaoMateH3Pipeline": {
         "prompt": TaoMateH3PromptInteractionHandler,
+    },
+    # Vidu S3 Avatar supports async prompt switches, 0-3 live reference images
+    # (prepare/batch/discard), and incremental PCM audio + interrupt at 0.5 s boundaries.
+    "ViduS3Pipeline": {
+        "prompt": ViduS3PromptInteractionHandler,
+        "reference": ViduS3ReferenceInteractionHandler,
+        "audio": ViduS3AudioInteractionHandler,
     },
 }

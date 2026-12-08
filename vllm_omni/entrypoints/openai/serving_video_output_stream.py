@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
@@ -65,6 +66,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     StreamingVideoFormat,
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
+    decode_audio_url,
     decode_input_reference,
 )
 from vllm_omni.inputs.data import (
@@ -82,7 +84,7 @@ _DEFAULT_STALL_TIMEOUT = 60.0
 _DEFAULT_START_TIMEOUT = 10.0
 _CONTROL_POLL_INTERVAL = 1.0
 _MAX_START_MESSAGE_SIZE = 4 * 1024 * 1024
-_MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
+_MAX_CONTROL_MESSAGE_SIZE = 4 * 1024 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
@@ -1009,70 +1011,76 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
-        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
-        video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
-        if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
-            video_codec_options = request.extra_params["video_codec_options"]
-
-        output_fps = vp.fps or gen_params.resolved_frame_rate or 16
-        encoder = create_streaming_video_encoder(
-            output_format=output_format,
-            fps=output_fps,
-            video_codec_options=video_codec_options,
-        )
-        pacing = request.streaming_pacing
-        max_output_bytes = pacing.max_output_bytes if pacing is not None and pacing.enabled else None
-        # Encoding must not block playback feedback, interactions, or stop.
-        # One worker also serializes close behind an encode that is still
-        # running when its asyncio waiter is cancelled.
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-stream-encoder")
-        loop = asyncio.get_running_loop()
-        close_future: Future[bytes] | None = None
-
-        def close_encoder() -> bytes:
-            try:
-                return encoder.close()
-            except Exception:
-                logger.exception("Failed to close streaming video encoder for %s", request_id)
-                raise
-
+        temp_paths: list[str] = []
         try:
-            async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
-                if result.error:
-                    raise RuntimeError(str(result.error))
-                encoded_chunks = await loop.run_in_executor(
-                    executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
-                )
-                for chunk, metadata in encoded_chunks:
-                    if max_output_bytes is not None and len(chunk) > max_output_bytes:
-                        raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
-                    yield (chunk, metadata)
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request, temp_paths=temp_paths)
+            video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
+            if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
+                video_codec_options = request.extra_params["video_codec_options"]
 
-            close_future = executor.submit(close_encoder)
-            # Shield the queued close: cancelling the session must not cancel
-            # the cleanup operation before the encoder thread gets to it.
-            close_waiter = asyncio.wrap_future(close_future)
-            close_waiter.add_done_callback(lambda future: None if future.cancelled() else future.exception())
-            final_chunk = await asyncio.shield(close_waiter)
-            if max_output_bytes is not None and len(final_chunk or b"") > max_output_bytes:
-                raise ValueError("encoded streaming trailer exceeds streaming_pacing.max_output_bytes")
-            if final_chunk:
-                yield (
-                    final_chunk,
-                    self._build_chunk_metadata(
-                        request_id=request_id,
-                        kind="trailer",
-                        byte_length=len(final_chunk),
-                        num_frames=0,
-                        stream_metadata={},
-                    ),
-                )
+            output_fps = vp.fps or gen_params.resolved_frame_rate or 16
+            encoder = create_streaming_video_encoder(
+                output_format=output_format,
+                fps=output_fps,
+                video_codec_options=video_codec_options,
+            )
+            pacing = request.streaming_pacing
+            max_output_bytes = pacing.max_output_bytes if pacing is not None and pacing.enabled else None
+            # Encoding must not block playback feedback, interactions, or stop.
+            # One worker also serializes close behind an encode that is still
+            # running when its asyncio waiter is cancelled.
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-stream-encoder")
+            loop = asyncio.get_running_loop()
+            close_future: Future[bytes] | None = None
+
+            def close_encoder() -> bytes:
+                try:
+                    return encoder.close()
+                except Exception:
+                    logger.exception("Failed to close streaming video encoder for %s", request_id)
+                    raise
+
+            try:
+                async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
+                    if result.error:
+                        raise RuntimeError(str(result.error))
+                    encoded_chunks = await loop.run_in_executor(
+                        executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
+                    )
+                    for chunk, metadata in encoded_chunks:
+                        if max_output_bytes is not None and len(chunk) > max_output_bytes:
+                            raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
+                        yield (chunk, metadata)
+
+                close_future = executor.submit(close_encoder)
+                # Shield the queued close: cancelling the session must not cancel
+                # the cleanup operation before the encoder thread gets to it.
+                close_waiter = asyncio.wrap_future(close_future)
+                close_waiter.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+                final_chunk = await asyncio.shield(close_waiter)
+                if max_output_bytes is not None and len(final_chunk or b"") > max_output_bytes:
+                    raise ValueError("encoded streaming trailer exceeds streaming_pacing.max_output_bytes")
+                if final_chunk:
+                    yield (
+                        final_chunk,
+                        self._build_chunk_metadata(
+                            request_id=request_id,
+                            kind="trailer",
+                            byte_length=len(final_chunk),
+                            num_frames=0,
+                            stream_metadata={},
+                        ),
+                    )
+            finally:
+                if close_future is None:
+                    executor.submit(close_encoder)
+                # Do not join a running encode on the event-loop thread. The
+                # executor drains its queued close and then releases its worker.
+                executor.shutdown(wait=False)
         finally:
-            if close_future is None:
-                executor.submit(close_encoder)
-            # Do not join a running encode on the event-loop thread. The
-            # executor drains its queued close and then releases its worker.
-            executor.shutdown(wait=False)
+            for path in temp_paths:
+                with suppress(OSError):
+                    os.unlink(path)
 
     def _encode_generation_result(
         self,
@@ -1103,8 +1111,10 @@ class OmniStreamingVideoOutputHandler:
     async def _build_prompt_and_sampling_params(
         self,
         request: VideoGenerationRequest,
+        *,
+        temp_paths: list[str] | None = None,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
-        """Build text-only diffusion inputs for the streaming endpoint."""
+        """Build diffusion inputs (text + optional image/audio references) for the streaming endpoint."""
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
         if request.negative_prompt is not None:
             prompt["negative_prompt"] = request.negative_prompt
@@ -1115,9 +1125,17 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
+        mm_data: dict[str, Any] = {}
         input_image = await self._decode_image_reference(request)
         if input_image is not None:
-            prompt["multi_modal_data"] = {"image": input_image}
+            mm_data["image"] = input_image
+        input_audio = await self._decode_audio_reference(request)
+        if input_audio is not None:
+            mm_data["audio"] = input_audio
+            if temp_paths is not None:
+                temp_paths.append(input_audio)
+        if mm_data:
+            prompt["multi_modal_data"] = mm_data
 
         if vp.width is not None and vp.height is not None:
             gen_params.width = vp.width
@@ -1186,6 +1204,25 @@ class OmniStreamingVideoOutputHandler:
         return media_data
 
     @staticmethod
+    async def _decode_audio_reference(request: VideoGenerationRequest) -> str | None:
+        audio_reference = request.audio_reference
+        if audio_reference is None:
+            return None
+        if isinstance(audio_reference, list):
+            if not audio_reference:
+                return None
+            if len(audio_reference) > 1:
+                raise HTTPException(
+                    HTTPStatus.BAD_REQUEST.value,
+                    detail="audio_reference must be a single audio reference.",
+                )
+            audio_reference = audio_reference[0]
+        try:
+            return await decode_audio_url(audio_reference.audio_url)
+        except InvalidInputReferenceError as exc:
+            raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+
+    @staticmethod
     def _apply_lora(lora_body: Any, gen_params: OmniDiffusionSamplingParams) -> None:
         try:
             lora_requests, lora_scales = parse_lora_requests(lora_body)
@@ -1199,7 +1236,8 @@ class OmniStreamingVideoOutputHandler:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
+        if lora_scales is not None:
+            gen_params.lora_scale = lora_scales
 
     async def _iter_generation_outputs(
         self,
