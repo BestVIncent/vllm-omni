@@ -21,7 +21,8 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -333,6 +334,115 @@ def validate_prompt_segments(segments: list[PromptSegment], duration: float | No
         if not segments:
             raise ValueError(f"prompt timeline has no segment within {duration}s")
     return segments
+
+
+@dataclass(frozen=True)
+class AvatarReferenceChange:
+    """Scheduled Avatar reference image set taking effect at ``start`` seconds."""
+
+    start: float
+    images: tuple[Any, ...]
+
+
+def frames_for_duration(duration: float, fps: int = 24) -> int:
+    """Convert an Avatar duration in seconds (positive multiple of 0.5 s) to ``1 + 12*N`` frames."""
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration):
+        raise ValueError("duration must be a finite positive number of seconds")
+    if duration <= 0:
+        raise ValueError("duration must be a finite positive number of seconds")
+    frames = round(duration * fps)
+    if abs(duration * 2 - round(duration * 2)) > 1e-6 or frames <= 0 or frames % (fps // 2):
+        raise ValueError("duration must be a positive multiple of 0.5 s")
+    return frames + 1
+
+
+def parse_avatar_reference_timeline(
+    timeline: str | Path | Sequence[dict[str, Any]],
+    duration: float,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[AvatarReferenceChange, ...]:
+    """Parse an Avatar reference timeline into ordered ``AvatarReferenceChange`` entries.
+
+    Accepts:
+      - A JSON file path (``Path`` or ``str``): relative image paths resolve
+        against the JSON file's parent directory.
+      - A JSON string representing a list of ``{"start": float, "images": [...]}`` dicts.
+      - An in-memory list/tuple of ``{"start": float, "images": [...]}`` dicts whose
+        ``images`` elements may be file paths (``str | Path``) or ``PIL.Image.Image``.
+    """
+    resolved_base = base_dir
+    if isinstance(timeline, Path):
+        resolved_base = timeline.parent
+        items = json.loads(timeline.read_text(encoding="utf-8"))
+    elif isinstance(timeline, str):
+        stripped = timeline.strip()
+        if stripped.startswith("["):
+            try:
+                items = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Avatar reference timeline is not valid JSON") from exc
+        else:
+            timeline_path = Path(stripped)
+            if not timeline_path.is_file():
+                raise ValueError(f"Avatar reference timeline file not found: {timeline_path}")
+            resolved_base = timeline_path.parent
+            items = json.loads(timeline_path.read_text(encoding="utf-8"))
+    else:
+        items = list(timeline)
+
+    if not isinstance(items, list):
+        raise ValueError("Avatar reference timeline must be a JSON array")
+
+    changes: list[AvatarReferenceChange] = []
+    previous_start = -1.0
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or set(item.keys()) != {"start", "images"}:
+            raise ValueError(f"Avatar reference timeline entry {index} needs start and images")
+        start, images = item["start"], item["images"]
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, (int, float))
+            or not math.isfinite(start)
+            or start < 0
+            or start <= previous_start
+        ):
+            raise ValueError(f"Avatar reference timeline entry {index} must have a nonnegative, increasing start time")
+        if not isinstance(images, (list, tuple)) or len(images) > 3:
+            raise ValueError(f"Avatar reference timeline entry {index} needs up to three images")
+
+        resolved_images: list[Any] = []
+        for image in images:
+            if isinstance(image, Image.Image):
+                resolved_images.append(image)
+            elif isinstance(image, (str, Path)):
+                raw = str(image)
+                if not raw.strip():
+                    raise ValueError(f"Avatar reference timeline entry {index} contains an empty image path")
+                img_path = Path(raw)
+                if not img_path.is_absolute() and resolved_base is not None:
+                    img_path = resolved_base / img_path
+                img_path = img_path.resolve()
+                if start < duration and not img_path.is_file():
+                    raise ValueError(f"Avatar reference image not found: {img_path}")
+                resolved_images.append(str(img_path))
+            else:
+                raise ValueError(
+                    f"Avatar reference timeline entry {index} contains unsupported image type {type(image).__name__}"
+                )
+
+        previous_start = float(start)
+        if start < duration:
+            changes.append(AvatarReferenceChange(float(start), tuple(resolved_images)))
+    return tuple(changes)
+
+
+def load_avatar_reference_timeline(path: str | Path, duration: float) -> tuple[AvatarReferenceChange, ...]:
+    """Load and validate an Avatar reference timeline JSON file."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ValueError(f"Avatar reference timeline file not found: {file_path}")
+    return parse_avatar_reference_timeline(file_path, duration)
 
 
 # ===========================================================================

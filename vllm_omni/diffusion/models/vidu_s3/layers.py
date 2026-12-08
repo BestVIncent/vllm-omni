@@ -11,6 +11,110 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+ALLOWED_ATTENTION_BACKENDS = frozenset({"auto", "sdpa", "flash_attn", "sage"})
+
+
+def validate_i0_renoise_t(t: float | None) -> float:
+    """Validate optional Avatar head renoise level ``i0_renoise_t`` in ``[0, 1]``."""
+    if t is None:
+        return 0.0
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not 0 <= t <= 1:
+        raise ValueError("i0_renoise_t must be a finite number in [0, 1]")
+    return float(t)
+
+
+def renoise_avatar_head(tokens: Tensor, t: float, seed: int) -> Tensor:
+    """Blend clean Avatar head latent tokens with deterministic Gaussian noise at level ``t``."""
+    rng = torch.Generator(device="cpu").manual_seed((seed + 1) % (2**64))
+    noise = torch.randn(tokens.shape, generator=rng, device="cpu", dtype=torch.float32)
+    return ((1.0 - t) * tokens.float() + t * noise.to(tokens.device)).to(tokens.dtype)
+
+
+def validate_attention_backend(backend: str | None) -> str:
+    """Validate attention backend name for Vidu S3 backbones and refiner."""
+    resolved = "auto" if backend is None else str(backend).lower()
+    if resolved not in ALLOWED_ATTENTION_BACKENDS:
+        raise ValueError(
+            f"Vidu S3 attention_backend must be one of {sorted(ALLOWED_ATTENTION_BACKENDS)}, got {backend!r}"
+        )
+    return resolved
+
+
+def _try_sage_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor | None:
+    try:
+        from sageattention import sageattn  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return sageattn(q, k, v, tensor_layout="NHD", is_causal=False)
+
+
+def _try_flash_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor | None:
+    try:
+        from flash_attn import flash_attn_func  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return flash_attn_func(q, k, v)
+
+
+def vidu_s3_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    backend: str = "auto",
+    kind: str = "main",
+    layout: str = "bthd",
+) -> Tensor:
+    """Run attention over ``[B, T, H, D]`` (``bthd``) or ``[B, H, T, D]`` (``bhtd``).
+
+    On CUDA, ``auto`` prefers SageAttention (for ``kind == "main"``) then
+    FlashAttention when installed, falling back cleanly to PyTorch SDPA.
+    Non-CUDA devices (CPU / MUSA) always use PyTorch SDPA under ``auto``.
+    """
+    resolved = validate_attention_backend(backend)
+    if layout not in ("bthd", "bhtd"):
+        raise ValueError(f"Unsupported attention layout: {layout!r}")
+
+    is_cuda_bf16_fp16 = q.device.type == "cuda" and q.dtype in (torch.bfloat16, torch.float16)
+
+    if resolved == "sage":
+        if not is_cuda_bf16_fp16:
+            raise ValueError("SageAttention requires CUDA BF16/FP16 tensors")
+        q_nhd, k_nhd, v_nhd = (
+            (q, k, v) if layout == "bthd" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        )
+        out = _try_sage_attention(q_nhd, k_nhd, v_nhd)
+        if out is None:
+            raise ImportError("attention_backend='sage' requires the 'sageattention' package")
+        return out if layout == "bthd" else out.transpose(1, 2)
+
+    if resolved == "flash_attn":
+        if not is_cuda_bf16_fp16:
+            raise ValueError("FlashAttention requires CUDA BF16/FP16 tensors")
+        q_nhd, k_nhd, v_nhd = (
+            (q, k, v) if layout == "bthd" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        )
+        out = _try_flash_attention(q_nhd, k_nhd, v_nhd)
+        if out is None:
+            raise ImportError("attention_backend='flash_attn' requires the 'flash-attn' package")
+        return out if layout == "bthd" else out.transpose(1, 2)
+
+    if resolved == "auto" and is_cuda_bf16_fp16:
+        q_nhd, k_nhd, v_nhd = (
+            (q, k, v) if layout == "bthd" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        )
+        if kind == "main":
+            out = _try_sage_attention(q_nhd, k_nhd, v_nhd)
+            if out is not None:
+                return out if layout == "bthd" else out.transpose(1, 2)
+        out = _try_flash_attention(q_nhd, k_nhd, v_nhd)
+        if out is not None:
+            return out if layout == "bthd" else out.transpose(1, 2)
+
+    if layout == "bthd":
+        return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+    return F.scaled_dot_product_attention(q, k, v)
+
 
 class ViduS3BackboneBlock(nn.Module):
     def forward(self, operation, *args, **kwargs):

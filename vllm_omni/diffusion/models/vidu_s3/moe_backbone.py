@@ -25,6 +25,10 @@ from .layers import (
     TimestepEmbedding,
     ViduS3BackboneBlock,
     W4A8Linear,
+    renoise_avatar_head,
+    validate_attention_backend,
+    validate_i0_renoise_t,
+    vidu_s3_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -60,6 +64,9 @@ class ViduS3MoEBackbone(nn.Module):
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
+        i0_renoise_t: float | None = 0.0,
+        sink_clean: bool | None = None,
+        attention_backend: str = "auto",
         tp_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
@@ -70,6 +77,13 @@ class ViduS3MoEBackbone(nn.Module):
         self.task, self.dtype = task, torch.bfloat16
         self.device = resolve_gpu_device(device)
         avatar = task == "avatar"
+        self.i0_renoise_t = validate_i0_renoise_t(i0_renoise_t) if avatar else 0.0
+        if sink_clean is None:
+            sink_clean = avatar
+        if not isinstance(sink_clean, bool):
+            raise ValueError("sink_clean must be boolean")
+        self.sink_clean = sink_clean
+        self.attention_backend = validate_attention_backend(attention_backend)
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
         self.timesteps = tuple(float(t) for t in timesteps)
@@ -150,6 +164,7 @@ class ViduS3MoEBackbone(nn.Module):
                     first=i == 0,
                     last=i == depth - 1,
                     tp_group=tp_group,
+                    attention_backend=self.attention_backend,
                 )
                 for i in range(depth)
             )
@@ -159,7 +174,8 @@ class ViduS3MoEBackbone(nn.Module):
         # Load the unchanged checkpoint on CPU, then release its large modulation
         # matrices before moving the remaining weights and small tables to CUDA.
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
+            schedule = (*self.timesteps, self.i0_renoise_t) if self.i0_renoise_t else self.timesteps
+            times = torch.tensor(schedule, dtype=torch.float32, device="cpu")
             self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}
             embeddings = tuple(self.timestep_embed(time.reshape(1).to(self.dtype)) for time in times)
             for block in self.vidu_blocks:
@@ -231,20 +247,22 @@ class ViduS3MoEBackbone(nn.Module):
             if not avatar:
                 self.references = refs
         if head is not None:
+            head_input = renoise_avatar_head(head, self.i0_renoise_t, request.seed) if self.i0_renoise_t else head
             self.forward_with_context(
-                head,
+                head_input,
                 prompt,
-                0.0,
+                self.i0_renoise_t,
                 audio=audio,
                 source=None,
                 references=refs,
                 commit=True,
                 caption_cache=caption_cache,
+                reference_cache=reference_cache,
             )
             video = head
         else:
             frames = 3 if avatar else 1
-            clean_sink = avatar and self.chunk_index <= (self.sink_frames - 1) // frames
+            clean_sink = avatar and self.sink_clean and self.chunk_index <= (self.sink_frames - 1) // frames
             height, width = grid
             noise = torch.randn(
                 (frames * height * width, channels),
@@ -840,9 +858,11 @@ class MoEAttention(nn.Module):
         avatar: bool,
         last: bool,
         tp_group=None,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.tp_group = tp_group
+        self.attention_backend = attention_backend
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
@@ -883,16 +903,9 @@ class MoEAttention(nn.Module):
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
 
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        ``F.scaled_dot_product_attention`` expects ``[batch, heads, tokens,
-        head_dim]``; the caller holds the checkpoint layout, so the middle two
-        axes are swapped here and back on the result.
-        """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, *, kind: str = "main") -> Tensor:
+        """Attention over ``[batch, tokens, heads, head_dim]``."""
+        return vidu_s3_attention(q, k, v, backend=self.attention_backend, kind=kind, layout="bthd")
 
     def avatar(
         self,
@@ -1090,6 +1103,7 @@ class MoEBlock(ViduS3BackboneBlock):
         first: bool,
         last: bool,
         tp_group=None,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.last = last
@@ -1106,6 +1120,7 @@ class MoEBlock(ViduS3BackboneBlock):
             avatar=avatar,
             last=last,
             tp_group=tp_group,
+            attention_backend=attention_backend,
         )
         if first:
             self.x_mlp = MLP(hidden, ffn, tp_group if avatar else None)

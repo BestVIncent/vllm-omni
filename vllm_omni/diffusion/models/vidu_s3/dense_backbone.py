@@ -11,7 +11,6 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .layers import (
@@ -22,6 +21,10 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
+    renoise_avatar_head,
+    validate_attention_backend,
+    validate_i0_renoise_t,
+    vidu_s3_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -56,6 +59,9 @@ class ViduS3DenseBackbone(nn.Module):
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
+        i0_renoise_t: float | None = 0.0,
+        sink_clean: bool | None = None,
+        attention_backend: str = "auto",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
     ) -> None:
@@ -63,6 +69,13 @@ class ViduS3DenseBackbone(nn.Module):
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         avatar = task == "avatar"
+        self.i0_renoise_t = validate_i0_renoise_t(i0_renoise_t) if avatar else 0.0
+        if sink_clean is None:
+            sink_clean = avatar
+        if not isinstance(sink_clean, bool):
+            raise ValueError("sink_clean must be boolean")
+        self.sink_clean = sink_clean
+        self.attention_backend = validate_attention_backend(attention_backend)
         gemm_backend = self.DEFAULT_GEMM_BACKEND if gemm_backend is None else gemm_backend
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
@@ -149,6 +162,7 @@ class ViduS3DenseBackbone(nn.Module):
                     cp_group=cp_group,
                     tp_group=tp_group,
                     reference_embeddings=reference_embeddings,
+                    attention_backend=self.attention_backend,
                 )
                 for i in range(depth)
             )
@@ -176,8 +190,9 @@ class ViduS3DenseBackbone(nn.Module):
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            schedule = (*self.timesteps, self.i0_renoise_t) if self.i0_renoise_t else self.timesteps
             embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in self.timesteps
+                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in schedule
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
@@ -278,11 +293,14 @@ class ViduS3DenseBackbone(nn.Module):
             conditions.append(condition)
             new_audio.append(raw_audio)
 
-        # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
+        # Sink KV is clean (t=0) unless sink_clean=False; head may be renoised when i0_renoise_t > 0.
         if prefill:
             video = head[0, :, 0].flatten(1).T.to(self.device, self.dtype)
+            head_input = renoise_avatar_head(video, self.i0_renoise_t, request.seed) if self.i0_renoise_t else video
+            step_index = len(self.timesteps) if self.i0_renoise_t else 0
             video = split_sequence(video, self.cp_group)
-            _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+            head_input = split_sequence(head_input, self.cp_group)
+            _, new_video = self(head_input, step_index, conditions, cache, video_rope, history_rope, write=True)
         else:
             video = torch.randn(
                 (frames * height * width, channels),
@@ -292,7 +310,7 @@ class ViduS3DenseBackbone(nn.Module):
             )
             video = video.to(self.device, self.dtype).float()
             video = split_sequence(video, self.cp_group)
-            in_sink = chunk < self.sink_chunks
+            in_sink = self.sink_clean and chunk < self.sink_chunks
             for step in range(len(self.timesteps) - 1, 0, -1):
                 s, t = self.timesteps[step - 1], self.timesteps[step]
                 velocity, new_video = self(
@@ -585,10 +603,12 @@ class DenseAttention(nn.Module):
         dtype: torch.dtype,
         cp_group=None,
         reference_embeddings: int = 0,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.heads, self.head_dim = heads, hidden // heads
         self.cp_group = cp_group
+        self.attention_backend = attention_backend
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         linear = Int8Linear if quantized else nn.Linear
@@ -615,17 +635,9 @@ class DenseAttention(nn.Module):
         self.c_proj = None if last else nn.Linear(hidden, hidden, bias=False, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        The call sites pass the checkpoint layout ``[tokens, heads, head_dim]``
-        with an added batch axis.  ``F.scaled_dot_product_attention`` expects
-        ``[batch, heads, tokens, head_dim]``, so the two middle axes are
-        swapped here and swapped back on the result.
-        """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, *, kind: str = "main") -> Tensor:
+        """Attention over ``[batch, tokens, heads, head_dim]``."""
+        return vidu_s3_attention(q, k, v, backend=self.attention_backend, kind=kind, layout="bthd")
 
     def prepare_conditions(
         self,
@@ -790,6 +802,7 @@ class DenseBlock(ViduS3BackboneBlock):
         cp_group=None,
         tp_group=None,
         reference_embeddings: int = 0,
+        attention_backend: str = "auto",
     ):
         super().__init__()
         self.avatar = avatar
@@ -802,6 +815,7 @@ class DenseBlock(ViduS3BackboneBlock):
             dtype=dtype,
             cp_group=cp_group,
             reference_embeddings=reference_embeddings,
+            attention_backend=attention_backend,
         )
         self.x_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         if avatar:
